@@ -59,11 +59,34 @@ def select(exists, quality, masks, threshold):
     return keep.nonzero().flatten()
 
 
+def trace_all(args):
+    """Like trace_window but keeps one entry per mask (None when nothing is traced) and the traced length."""
+    y, h, w, stack = args
+    out = []
+    for plane in stack:
+        _, curves = trace_window((y, h, w, plane[None], 0))
+        if not curves:
+            out.append(None)
+            continue
+        out.append(curves[0])
+    return y, out
+
+
+def length(curve):
+    total, prev = 0., None
+    for p in curve:
+        if p is not None and prev is not None:
+            total += ((p[0] - prev[0]) ** 2 + (p[1] - prev[1]) ** 2) ** .5
+        prev = p
+    return total
+
+
 def well_windows(model, key, threshold, flip):
     m = wells.meta(key)
-    for y in range(0, m["height"], WINDOW):
+    first = m["top"] // WINDOW * WINDOW
+    for y in range(first, min(m["height"], m["top"] + 2 * m["rows"]), WINDOW):
         h = min(WINDOW, m["height"] - y)
-        planes = []
+        planes, scores = [], []
         for left, width in tiles(m["width"]):
             image, real = wells.get_window(key, y - HALO, left, width, ROWS)
             exists, quality, masks = candidates(model, image, real)
@@ -80,11 +103,26 @@ def well_windows(model, key, threshold, flip):
             hi = cut.shape[2] if left + width >= m["width"] else cut.shape[2] - OVERLAP // 4
             full[:, :, a + lo:min(b, a + hi)] = cut[:, :, lo:min(hi, b - a)]
             planes.append(full)
+            scores.append(torch.stack([exists[keep], quality[keep]], 1))
         stack = torch.cat(planes) if planes else torch.zeros((0, 1, 1))
-        yield y, h, m["width"], (stack * 255).round().byte().cpu().numpy()
+        scores = torch.cat(scores).cpu().numpy() if scores else np.zeros((0, 2))
+        yield y, h, m["width"], (stack * 255).round().byte().cpu().numpy(), scores
 
 
-def run(weights, directory, ids, test, threshold, min_length, flip):
+def choose(windows, threshold, min_length, score=None):
+    """Curves of one well from its candidate table: [(y, [(exists, quality, curve), ...]), ...]."""
+    out = []
+    for y, cands in windows:
+        keep = []
+        for e, q, curve in cands:
+            p = e * q if score is None else score(e, q)
+            if curve is not None and p >= threshold and length(curve) >= min_length:
+                keep.append(curve)
+        out.append((y, keep))
+    return pack(out)
+
+
+def run(weights, directory, ids, test, threshold, min_length, flip, dump):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     if test:
@@ -98,9 +136,15 @@ def run(weights, directory, ids, test, threshold, min_length, flip):
         start = time.monotonic()
         with ProcessPoolExecutor(6) as pool:
             for key in todo:
-                jobs = [pool.submit(trace_window, (y, h, w, stack, min_length))
-                        for y, h, w, stack in well_windows(model, key, threshold, flip)]
-                curves = pack([f.result() for f in jobs])
+                jobs = [(pool.submit(trace_all, (y, h, w, stack)), scores)
+                        for y, h, w, stack, scores in well_windows(model, key, dump if dump else threshold, flip)]
+                table = []
+                for job, scores in jobs:
+                    y, traced = job.result()
+                    table.append((y, [(round(float(e), 4), round(float(q), 4), c) for (e, q), c in zip(scores, traced)]))
+                if dump:
+                    (directory / (key + ".cand.json")).write_text(json.dumps(table, separators=(",", ":")))
+                curves = choose(table, threshold, min_length)
                 cell = json.dumps(curves, separators=(",", ":"), allow_nan=False)
                 validate_cell(key, cell)
                 tmp = directory / (key + ".tmp")
@@ -122,4 +166,5 @@ if __name__ == "__main__":
     parser.add_argument("--threshold", type=float, default=.4)
     parser.add_argument("--min-length", type=float, default=60)
     parser.add_argument("--flip", action="store_true")
+    parser.add_argument("--dump", type=float, default=0, help="also write every candidate scoring at least this")
     run(**vars(parser.parse_args()))

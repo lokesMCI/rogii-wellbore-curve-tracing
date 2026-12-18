@@ -15,10 +15,10 @@ from prepare import labels
 MIX = {"rgb": .624, "bilevel": .192, "palette": .184}
 
 
-def scores(directory, ids):
+def scores(directory, ids, fresh=False):
     directory = Path(directory)
     cache = directory / "scores.csv"
-    if cache.exists():
+    if cache.exists() and not fresh:
         frame = pd.read_csv(cache, index_col="id")
         if set(ids) <= set(frame.index):
             return frame.loc[ids]
@@ -44,6 +44,22 @@ def bootstrap(values, modes, rounds=2000, seed=0):
         pick = np.concatenate([rng.choice(i, len(i)) for i in index.values()])
         out.append(mixed(values[pick], modes[pick]))
     return np.percentile(out, [2.5, 97.5])
+
+
+def report(directory, ids, brief=False):
+    """Print the scores of freshly written predictions (never the cached scores.csv)."""
+    frame = scores(directory, ids, fresh=True).copy()
+    modes = np.array([wells.meta(k)["mode"] for k in ids])
+    frame["mode"] = modes
+    table = frame.groupby("mode").mean(numeric_only=True)
+    values = frame["Curve-PQ"].to_numpy()
+    if brief:
+        print("  " + "  ".join(f"{m} {table.loc[m, 'Curve-PQ']:.4f}" for m in table.index),
+              f" test-mix {mixed(values, modes):.4f}  missed {mixed(frame['missed'].to_numpy(), modes):.2f}"
+              f"  spurious {mixed(frame['spurious'].to_numpy(), modes):.2f}", flush=True)
+    else:
+        print(table.round(4).to_string())
+        print(f"wells {len(ids)}  plain mean {values.mean():.4f}  test-mix {mixed(values, modes):.4f}", flush=True)
 
 
 def main():
