@@ -31,7 +31,7 @@ Code for the Kaggle competition [ROGII Wellbore Curve Tracing](https://www.kaggl
 
 ```bash
 pip install -r requirements.txt
-python fetch.py                       # data into ./data
+python fetch.py b01                   # one batch at a time (b01..b12, test) into ./data
 python insttrain.py --steps 16000 --name inst
 python quality.py inst.pt rank.pkl dev30.txt
 IDS=dev30.txt RANKER=rank.pkl python instpredict.py inst.pt val --score .6 --overlap .5   # held-out score

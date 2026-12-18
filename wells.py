@@ -160,6 +160,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("parts", nargs="*", default=[f"b{i:02}" for i in range(1, 13)] + ["test"])
     parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--all-validation", action="store_true", help="fetch every b12 well, not only those on disk")
     args = parser.parse_args()
     with (DATA / "train_manifest.csv").open() as file:
         manifest = list(csv.DictReader(file))
@@ -170,7 +171,7 @@ def main():
                 jobs += [(p.stem, folder, True) for p in sorted((DATA / folder).glob("*.tif"))]
             continue
         ids = [r["id"] for r in manifest if r["part"] == part]
-        if part == "b12":  # validation only: keep to the wells already on disk, full height, raw kept
+        if part == "b12" and not args.all_validation:  # validation: full height, raw kept
             ids = [k for k in ids if (DATA / "train_images_b12" / f"{k}.tif").exists()]
         labels(part, ids)
         jobs += [(k, f"train_images_{part}", part == "b12") for k in ids]
