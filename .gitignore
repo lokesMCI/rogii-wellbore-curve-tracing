@@ -1,0 +1,9 @@
+/*
+!/.gitignore
+!/README.md
+!/requirements.txt
+!/*.py
+!/*.sh
+!/dev30.txt
+!/modes.json
+!/weights/
