@@ -76,7 +76,7 @@ def tables(directory, ids):
         return dict(pool.map(well_table, [(directory, key) for key in ids]))
 
 
-def write(directory, out, ids, threshold, min_length, score=None, oracle=None):
+def write(directory, out, ids, threshold, min_length, score=None, oracle=None, same=None):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     for key in ids:
@@ -84,7 +84,7 @@ def write(directory, out, ids, threshold, min_length, score=None, oracle=None):
         if oracle is not None:  # diagnostic only: keep exactly the candidates the annotation matches
             flags = iter(oracle[key][:, 3] >= .5)
             table = [(y, [(1, 1, c) if next(flags) else (0, 0, c) for e, q, c in cands]) for y, cands in table]
-        cell = json.dumps(choose(table, threshold, min_length, score), separators=(",", ":"), allow_nan=False)
+        cell = json.dumps(choose(table, threshold, min_length, score, same), separators=(",", ":"), allow_nan=False)
         validate_cell(key, cell)
         (out / f"{key}.json").write_text(cell)
 
@@ -114,7 +114,20 @@ def fit(directory, ids, path):
     joblib.dump(Calibration(models), path)
 
 
-def sweep(directory, ids, calibration, min_length):
+def one(job):
+    directory, key, threshold, min_length, same = job
+    write(directory, f"tmp_select_{same}", [key], threshold, min_length, same=same)
+
+
+def sweep(directory, ids, calibration, min_length, sames=None, thresholds=(.2, .3, .35, .4, .45, .5, .55, .6)):
+    if sames:
+        for same in sames:
+            for threshold in thresholds:
+                with ProcessPoolExecutor(4) as pool:
+                    list(pool.map(one, [(directory, key, threshold, min_length, same) for key in ids]))
+                print("threshold", threshold, "same", same)
+                evaluate.report(f"tmp_select_{same}", ids, brief=True)
+        return
     cal = joblib.load(calibration) if calibration else None
     data = tables(directory, ids)
     write(directory, "tmp_select", ids, .5, 0, oracle=data)
@@ -137,13 +150,16 @@ if __name__ == "__main__":
     parser.add_argument("--out")
     parser.add_argument("--threshold", type=float, default=.4)
     parser.add_argument("--min-length", type=float, default=60)
+    parser.add_argument("--same", type=float, nargs="*")
+    parser.add_argument("--thresholds", type=float, nargs="*", default=[.2, .3, .35, .4, .45, .5, .55, .6])
     args = parser.parse_args()
     ids = Path(args.ids).read_text().split()
     if args.command == "fit":
         fit(args.directory, ids, args.calibration)
     elif args.command == "sweep":
-        sweep(args.directory, ids, args.calibration, args.min_length)
+        sweep(args.directory, ids, args.calibration, args.min_length, args.same, args.thresholds)
     else:
         cal = joblib.load(args.calibration) if args.calibration else None
         for key in ids:
-            write(args.directory, args.out, [key], args.threshold, args.min_length, cal.scorer(wells.meta(key)["mode"]) if cal else None)
+            write(args.directory, args.out, [key], args.threshold, args.min_length, cal.scorer(wells.meta(key)["mode"]) if cal else None,
+                  same=args.same[0] if args.same else None)

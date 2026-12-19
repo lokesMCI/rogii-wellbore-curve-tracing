@@ -14,6 +14,7 @@ import torch
 
 import wells
 from instpredict import trace_window
+from data import metric
 from predict import create_submission, evaluate, validate_cell
 from trace import pack
 from v2net import CurveFormer
@@ -109,16 +110,43 @@ def well_windows(model, key, threshold, flip):
         yield y, h, m["width"], (stack * 255).round().byte().cpu().numpy(), scores
 
 
-def choose(windows, threshold, min_length, score=None):
-    """Curves of one well from its candidate table: [(y, [(exists, quality, curve), ...]), ...]."""
+EVERYWHERE = np.array([[-1e9, -1e9, 1e9, 1e9]])
+
+
+def sampled(curve):
+    """The curve as the metric sees it (1 px resampling, pieces under 50 px removed), or None."""
+    parts, part = [], []
+    for p in list(curve) + [None]:
+        if p is None:
+            if len(part) >= 2:
+                parts.append(np.array(part, float))
+            part = []
+        else:
+            part.append(p)
+    return metric._prepare(parts, EVERYWHERE) if parts else None
+
+
+def choose(windows, threshold, min_length, score=None, same=None):
+    """Curves of one well from its candidate table: [(y, [(exists, quality, curve), ...]), ...].
+
+    same: a candidate is dropped when its metric F against a better-scored kept candidate reaches this value,
+    i.e. the two would compete for the same annotated curve."""
     out = []
     for y, cands in windows:
         keep = []
         for e, q, curve in cands:
             p = e * q if score is None else score(e, q)
             if curve is not None and p >= threshold and length(curve) >= min_length:
-                keep.append(curve)
-        out.append((y, keep))
+                keep.append((p, curve))
+        if same is not None and len(keep) > 1:
+            keep.sort(key=lambda item: -item[0])
+            kept = []
+            for p, curve in keep:
+                c = sampled(curve)
+                if c is None or all(metric._pair_f(c, k) < same for _, _, k in kept if k is not None):
+                    kept.append((p, curve, c))
+            keep = [(p, curve) for p, curve, _ in kept]
+        out.append((y, [curve for _, curve in keep]))
     return pack(out)
 
 
