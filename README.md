@@ -56,3 +56,13 @@ python quality.py inst.pt rank.pkl dev30.txt
 IDS=dev30.txt RANKER=rank.pkl python instpredict.py inst.pt val --score .6 --overlap .5   # held-out score
 RANKER=weights/rank_c_all.pkl python instpredict.py weights/instc.pt out --test --score .6 --overlap .5   # submission
 ```
+
+## Final (critic rounds)
+
+58 critic agents each answered one question about the pipeline with a measurement; two changes survived the check on 204 unseen wells
+(0.8765 -> 0.8820 test-mix, +0.0055, 95% CI +0.0037 to +0.0074):
+
+- `selector/target_tiebreak.py`: selector refitted with Hungarian utility `1 + exists*quality` (no F bonus) as training target.
+- `selector/stroke_geometry.py`: endpoints of horizontal strokes moved by a 5x5 table fitted on matched curves (the tracer draws them about 1.4 px off).
+
+`selector/final.py` chains both (`production.py` is `ranker.py`); `selector/mksub2.py final <outdir>` writes the submission. All critic answers: `selector/critic_results.json`.
