@@ -38,11 +38,13 @@ def candidates(model, image, real, flip=False):
     if flip:
         x, v = x.flip(3), v.flip(2)
     with torch.autocast("cuda"):
-        outputs, pixels, _ = model(x, v, all_layers=False)
+        outputs, pixels, ink = model(x, v, all_layers=False)
     exists, quality, _, emb = outputs[-1]
     masks = model.render(emb[0].float(), pixels[0].float()).sigmoid()
+    ink = ink[0, 0].float().sigmoid()
     if flip:
-        masks = masks.flip(2)
+        masks, ink = masks.flip(2), ink.flip(1)
+    candidates.ink, candidates.emb = ink, emb[0].float()
     return exists[0].float().sigmoid(), quality[0].float().sigmoid(), masks
 
 
@@ -87,7 +89,7 @@ def well_windows(model, key, threshold, flip):
     first = m["top"] // WINDOW * WINDOW
     for y in range(first, min(m["height"], m["top"] + 2 * m["rows"]), WINDOW):
         h = min(WINDOW, m["height"] - y)
-        planes, scores = [], []
+        planes, scores, feats, embs = [], [], [], []
         for left, width in tiles(m["width"]):
             image, real = wells.get_window(key, y - HALO, left, width, ROWS)
             exists, quality, masks = candidates(model, image, real)
@@ -105,9 +107,44 @@ def well_windows(model, key, threshold, flip):
             full[:, :, a + lo:min(b, a + hi)] = cut[:, :, lo:min(hi, b - a)]
             planes.append(full)
             scores.append(torch.stack([exists[keep], quality[keep]], 1))
+            feats.append(evidence(masks, keep, candidates.ink, exists * quality, left, lo, hi, cut.shape[2]))
+            embs.append(candidates.emb[keep])
         stack = torch.cat(planes) if planes else torch.zeros((0, 1, 1))
         scores = torch.cat(scores).cpu().numpy() if scores else np.zeros((0, 2))
+        well_windows.extra.append((torch.cat(feats).cpu().numpy() if feats else np.zeros((0, 12)),
+                                   torch.cat(embs).cpu().numpy().astype(np.float16) if embs else np.zeros((0, 65), np.float16)))
         yield y, h, m["width"], (stack * 255).round().byte().cpu().numpy(), scores
+
+
+well_windows.extra = []
+
+
+def evidence(masks, keep, ink, p, left, lo, hi, width):
+    """Mask evidence of the kept queries of one tile: N,12.
+
+    mean probability inside the mask, area, stability (IoU of the mask at .35 and .65), share of its pixels where it
+    is the strongest query, share where a better-scored query also claims the pixel, mean ink probability inside,
+    share of the tile's ink it covers, share of its area in the tile's owned columns, query index, tile left,
+    share of area in the left / right seam band."""
+    if not len(keep):
+        return torch.zeros((0, 12), device=masks.device)
+    hard = masks > .5
+    top = masks.argmax(0)
+    order = torch.where(hard, p[:, None, None], torch.zeros((), device=masks.device)).max(0).values
+    inked = (ink > .5).sum().clamp(min=1)
+    rows = []
+    for i in keep.tolist():
+        m, h = masks[i], hard[i]
+        area = h.sum().clamp(min=1)
+        wide, narrow = (m > .35), (m > .65)
+        own = h[:, lo:hi].sum() / area
+        rows.append(torch.stack([m[h].mean() if h.any() else m.max(), area.float(), narrow.sum() / wide.sum().clamp(min=1),
+                                 (h & (top == i)).sum() / area, (h & (order > p[i])).sum() / area,
+                                 ink[h].mean() if h.any() else ink.new_zeros(()), (h & (ink > .5)).sum() / inked, own,
+                                 ink.new_tensor(float(i)), ink.new_tensor(float(left)),
+                                 h[:, :lo + 128].sum() / area if lo else ink.new_zeros(()),
+                                 h[:, hi - 128:].sum() / area if hi < width else ink.new_zeros(())]))
+    return torch.stack(rows)
 
 
 EVERYWHERE = np.array([[-1e9, -1e9, 1e9, 1e9]])
@@ -166,12 +203,16 @@ def run(weights, directory, ids, test, threshold, min_length, flip, dump):
             for key in todo:
                 jobs = [(pool.submit(trace_all, (y, h, w, stack)), scores)
                         for y, h, w, stack, scores in well_windows(model, key, dump if dump else threshold, flip)]
+                extra, well_windows.extra = well_windows.extra, []
                 table = []
                 for job, scores in jobs:
                     y, traced = job.result()
                     table.append((y, [(round(float(e), 4), round(float(q), 4), c) for (e, q), c in zip(scores, traced)]))
                 if dump:
                     (directory / (key + ".cand.json")).write_text(json.dumps(table, separators=(",", ":")))
+                    (directory / (key + ".feat.json")).write_text(json.dumps(
+                        [np.round(f, 4).tolist() for f, _ in extra], separators=(",", ":")))
+                    np.savez_compressed(directory / (key + ".emb.npz"), *[e for _, e in extra])
                 curves = choose(table, threshold, min_length)
                 cell = json.dumps(curves, separators=(",", ":"), allow_nan=False)
                 validate_cell(key, cell)
